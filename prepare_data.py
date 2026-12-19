@@ -18,6 +18,8 @@ Output:
   frames_dir/<split>/<class>/<video name>/000000.jpg ...   (frames_per_video evenly spaced
                                                            frames, short side frame_short_side)
   splits_dir/train.csv, val.csv, test.csv                  (video_id, label, num_frames)
+  splits_dir/prepare_latency.json                          (time per video: decode with
+                                                           resize, save)
 
 Usage:
   python prepare_data.py [--config config.yaml]
@@ -25,6 +27,7 @@ Usage:
 """
 
 import argparse
+import json
 import random
 import tempfile
 from pathlib import Path
@@ -32,7 +35,8 @@ from pathlib import Path
 import cv2  # type: ignore[import-not-found,import-untyped]
 import numpy as np  # type: ignore[import-not-found,import-untyped]
 
-from utils import FRAME_NAME_FORMAT, load_config, write_dummy_video, write_split_csv
+from utils import (FRAME_NAME_FORMAT, LatencyMeter, format_latency, load_config,
+                   write_dummy_video, write_split_csv)
 
 
 VIDEO_EXTENSIONS = {".avi", ".mp4", ".mpg", ".mpeg", ".mov", ".mkv", ".webm"}
@@ -153,7 +157,7 @@ def resize_short_side(frame, short_side):
     return cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
 
 
-def extract_frames(video_path, out_dir, frames_per_video, short_side):
+def extract_frames(video_path, out_dir, frames_per_video, short_side, latency=None):
     """Decode a video, keep evenly spaced frames, resize them, and save them as JPGs.
 
     All frames are decoded because the frame count stored in video headers is often wrong.
@@ -163,6 +167,8 @@ def extract_frames(video_path, out_dir, frames_per_video, short_side):
         out_dir (Path): Output folder (created), gets 000000.jpg, 000001.jpg, ...
         frames_per_video (int): Frames to keep; shorter videos keep all their frames.
         short_side (int): Frames are resized so min(H, W) == short_side.
+        latency (LatencyMeter, optional): Gets the time of the stages decode (with resize)
+            and save.
 
     Returns:
         int: Number of frames saved.
@@ -170,6 +176,8 @@ def extract_frames(video_path, out_dir, frames_per_video, short_side):
     Raises:
         RuntimeError: If the video can't be opened or has no frames.
     """
+    latency = LatencyMeter() if latency is None else latency
+    latency.start()
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"cannot open video: {video_path}")
@@ -182,6 +190,7 @@ def extract_frames(video_path, out_dir, frames_per_video, short_side):
     cap.release()
     if not frames:
         raise RuntimeError(f"no frames could be decoded from: {video_path}")
+    latency.lap("decode")
 
     # keep the center frame of frames_per_video equal-length pieces of the video
     n = len(frames)
@@ -191,6 +200,8 @@ def extract_frames(video_path, out_dir, frames_per_video, short_side):
     out_dir.mkdir(parents=True)
     for out_index, frame_index in enumerate(keep):
         cv2.imwrite(str(out_dir / FRAME_NAME_FORMAT.format(out_index)), frames[frame_index])
+    latency.lap("save")
+    latency.stop(1)
     return len(keep)
 
 
@@ -221,6 +232,7 @@ def prepare(cfg):
 
     all_rows = {}
     done = 0
+    meter = LatencyMeter()
     for split in SPLIT_NAMES:
         rows = []
         for video_path, label in splits[split]:
@@ -228,13 +240,18 @@ def prepare(cfg):
             if any(row[0] == video_id for row in rows):
                 raise ValueError(f"two videos map to {video_id} (same name, other extension?)")
             num_frames = extract_frames(video_path, frames_dir / video_id,
-                                        cfg["frames_per_video"], cfg["frame_short_side"])
+                                        cfg["frames_per_video"], cfg["frame_short_side"],
+                                        meter)
             rows.append((video_id, label, num_frames))
             done += 1
             if done % PRINT_EVERY == 0 or done == total:
                 print(f"  extracted {done}/{total}")
         write_split_csv(Path(cfg["splits_dir"]) / f"{split}.csv", rows)
         all_rows[split] = rows
+    latency = meter.summary()
+    (Path(cfg["splits_dir"]) / "prepare_latency.json").write_text(json.dumps(latency, indent=2),
+                                                                  encoding="utf-8")
+    print(f"latency (one clip = one video): {format_latency(latency)}")
     print(f"done: frames in {frames_dir}, splits in {cfg['splits_dir']}")
     return all_rows
 

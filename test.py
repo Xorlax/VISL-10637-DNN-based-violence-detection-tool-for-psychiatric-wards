@@ -2,7 +2,11 @@
 Evaluate a trained checkpoint on the test split (or any split).
 
 Reports accuracy, precision / recall / F1 of the positive class (classes[1], e.g. Fight)
-and the confusion matrix; prints them and saves them to results_dir/<split>_metrics.json.
+the confusion matrix, and the latency per clip (data loading, transfer to the device, model;
+see utils.LatencyMeter); prints them and saves them to results_dir/<split>_metrics.json.
+
+The latency is measured on batches of batch_size clips. For the delay of a single clip, as
+in live use, see benchmark.py and infer.py.
 
 Usage:
     python test.py [--config config.yaml] [--checkpoint checkpoints/best.pt] [--split test]
@@ -19,8 +23,8 @@ from torch import nn  # type: ignore[import-not-found,import-untyped]
 from torch.utils.data import DataLoader  # type: ignore[import-not-found,import-untyped]
 
 from dataset import VideoDataset
-from utils import (build_model, compute_metrics, evaluate, get_device, load_checkpoint,
-                   load_config, make_dummy_dataset, set_seed)
+from utils import (LatencyMeter, build_model, compute_metrics, evaluate, format_latency,
+                   get_device, load_checkpoint, load_config, make_dummy_dataset, set_seed)
 
 
 def run_test(cfg, checkpoint_path, split):
@@ -37,7 +41,8 @@ def run_test(cfg, checkpoint_path, split):
         split (str): "train", "val" or "test".
 
     Returns:
-        dict: Metrics from utils.compute_metrics plus loss, split, checkpoint, epoch, classes.
+        dict: Metrics from utils.compute_metrics plus loss, split, checkpoint, epoch, classes,
+            batch_size, device and latency (LatencyMeter.summary).
     """
     device = get_device()
     model, ckpt = load_checkpoint(checkpoint_path, device)
@@ -47,11 +52,14 @@ def run_test(cfg, checkpoint_path, split):
                       train_cfg["n_segment"], train_cfg["image_size"], train=False)
     loader = DataLoader(ds, batch_size=cfg["batch_size"], shuffle=False,
                         num_workers=cfg["num_workers"], pin_memory=device.type == "cuda")
-    loss, preds, labels = evaluate(model, loader, nn.CrossEntropyLoss(), device)
+    latency = LatencyMeter(device)
+    loss, preds, labels = evaluate(model, loader, nn.CrossEntropyLoss(), device, latency)
 
     metrics = compute_metrics(preds, labels, num_classes=len(train_cfg["classes"]))
     metrics.update({"loss": loss, "split": split, "checkpoint": str(checkpoint_path),
-                    "epoch": ckpt["epoch"], "classes": train_cfg["classes"]})
+                    "epoch": ckpt["epoch"], "classes": train_cfg["classes"],
+                    "batch_size": cfg["batch_size"], "device": str(device),
+                    "latency": latency.summary()})
 
     results_dir = Path(cfg["results_dir"])
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -67,7 +75,7 @@ def format_report(metrics):
 
     Args:
         metrics (dict): Output of run_test (needs accuracy, precision, recall, f1, loss,
-            confusion_matrix, classes, split, epoch).
+            confusion_matrix, classes, split, epoch, latency).
 
     Returns:
         str: Multi-line report.
@@ -81,6 +89,7 @@ def format_report(metrics):
              f"  precision {metrics['precision']:.4f}   ({classes[1]})",
              f"  recall    {metrics['recall']:.4f}   ({classes[1]})",
              f"  f1        {metrics['f1']:.4f}   ({classes[1]})",
+             f"  latency   {format_latency(metrics['latency'])}",
              "  confusion matrix (rows = true, columns = predicted):",
              "  " + " " * width + "".join(f"{name:>{width}}" for name in classes)]
     for name, row in zip(classes, metrics["confusion_matrix"]):
@@ -115,6 +124,7 @@ def _self_test():
         assert [sum(row) for row in cm] == [3, 3], f"each class has 3 test clips: {cm}"
         assert abs(metrics["accuracy"] - (cm[0][0] + cm[1][1]) / 6) < 1e-9, "accuracy != trace/N"
         assert metrics["epoch"] == 3 and metrics["split"] == "test", "wrong epoch/split"
+        assert metrics["latency"]["stages"]["model"]["per_clip_ms"] > 0, "latency not measured"
         print("[1] run_test metrics ... OK")
 
         # 2) the JSON file holds exactly the returned metrics
@@ -125,6 +135,7 @@ def _self_test():
         # 3) format_report shows the scores and a labelled confusion matrix
         report = format_report(metrics)
         assert f"accuracy  {metrics['accuracy']:.4f}" in report, "accuracy missing in report"
+        assert "ms/clip" in report, "latency missing in report"
         assert report.count("NonFight") == 2 and "(Fight)" in report, "class names missing"
         print("[3] format_report ... OK")
 

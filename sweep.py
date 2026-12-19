@@ -3,15 +3,18 @@ Hyperparameter sweep: run train.py's train() once per combination of config valu
 
 Every run gets its own folder runs_dir/<name>/ with its config.yaml, last.pt, best.pt and
 history.json. After every run, runs_dir/summary.csv is rewritten with one row per run
-(its values, best epoch, val accuracy / F1 at that epoch), sorted by val accuracy.
-Runs whose history.json already exists are skipped, so an interrupted sweep can be resumed
-by running the same command again.
+(its values, best epoch, val accuracy / F1 and model latency per clip at that epoch),
+sorted by val accuracy.
+Finished runs (history.json holds all epochs) are skipped, so an interrupted sweep can be
+resumed by running the same command again; an interrupted run starts over from epoch 1.
 
 Pick the best run by VALIDATION score, then evaluate only that one with test.py:
     python test.py --checkpoint runs/<name>/best.pt
 
 Usage:
-    python sweep.py                                   (default grid, see --grid)
+    python sweep.py                                   (essential preset)
+    python sweep.py --preset lr_arch
+    python sweep.py --preset full
     python sweep.py --grid lr=0.003,0.01,0.03 weight_decay=0.0001,0.0005 seed=0,1,2
     python sweep.py --self-test
 """
@@ -25,11 +28,37 @@ from pathlib import Path
 
 import yaml  # type: ignore[import-not-found,import-untyped]
 
+from learning_curves import best_entry
 from train import train
 from utils import load_config, make_dummy_dataset
 
 
-DEFAULT_GRID = ["lr=0.003,0.01,0.03", "weight_decay=0.0001,0.0005"]
+SWEEP_PRESETS = {
+    "quick": ["lr=0.003,0.01,0.03", "weight_decay=0.0001,0.0005"],
+    "lr_arch": ["lr=0.003,0.01,0.03", "arch=small,large"],
+    "essential": [
+        "lr=0.003,0.01,0.03",
+        "arch=small,large",
+        "weight_decay=0.0001,0.0005",
+        "dropout=0.3,0.5",
+    ],
+    "full": [
+        "lr=0.003,0.01,0.03",
+        "arch=small,large",
+        "weight_decay=0.0001,0.0005",
+        "dropout=0.3,0.5",
+        "n_segment=4,8",
+        "shift_div=4,8",
+    ],
+}
+
+
+def preset_grid(name, base_cfg):
+    """Resolve a named sweep preset to a parsed grid."""
+    if name not in SWEEP_PRESETS:
+        choices = ", ".join(SWEEP_PRESETS)
+        raise ValueError(f"unknown preset {name!r}; choose one of: {choices}")
+    return parse_grid(SWEEP_PRESETS[name], base_cfg)
 
 
 def parse_grid(items, base_cfg):
@@ -91,7 +120,9 @@ def sweep(base_cfg, grid, runs_dir):
 
     Returns:
         list of dict: Summary rows (name, swept values, best_epoch, val_accuracy, val_f1,
-            val_loss), sorted by val_accuracy, best first.
+            val_loss, val_model_clip_ms), sorted by val_accuracy, best first.
+            val_model_clip_ms is the model's time per clip in validation batches (None for
+            a run trained before latency was measured).
     """
     runs_dir = Path(runs_dir)
     combos = [dict(zip(grid, values)) for values in itertools.product(*grid.values())]
@@ -102,24 +133,28 @@ def sweep(base_cfg, grid, runs_dir):
         run_dir = runs_dir / name
         history_path = run_dir / "history.json"
 
-        # train (or reuse a finished run)
-        if history_path.is_file():
+        # train, or reuse a finished run (train.py writes history.json after every epoch, so the
+        # file alone doesn't mean that the run was finished)
+        history = (json.loads(history_path.read_text(encoding="utf-8"))
+                   if history_path.is_file() else [])
+        if len(history) >= values.get("epochs", base_cfg["epochs"]):
             print(f"\n[{i}/{len(combos)}] {name}: already done, skipping")
-            history = json.loads(history_path.read_text(encoding="utf-8"))
         else:
             print(f"\n[{i}/{len(combos)}] {name}")
             cfg = dict(base_cfg, **values, checkpoint_dir=str(run_dir))
             run_dir.mkdir(parents=True, exist_ok=True)
             (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False),
                                                  encoding="utf-8")
-            history = train(cfg)
+            history = train(cfg, final_test=False)   # only the chosen run should be tested
             history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
-        # best epoch = the one best.pt was saved at (first epoch with the max val accuracy)
-        best = max(history, key=lambda h: h["val_accuracy"])
+        # best epoch = the one best.pt was saved at
+        best = best_entry(history)
+        clip_ms = (best["val_latency"]["stages"]["model"]["per_clip_ms"]
+                   if "val_latency" in best else None)
         rows.append({"name": name, **values, "best_epoch": best["epoch"],
                      "val_accuracy": best["val_accuracy"], "val_f1": best["val_f1"],
-                     "val_loss": best["val_loss"]})
+                     "val_loss": best["val_loss"], "val_model_clip_ms": clip_ms})
         rows.sort(key=lambda r: r["val_accuracy"], reverse=True)
         _write_summary(runs_dir / "summary.csv", rows)
 
@@ -178,15 +213,25 @@ def _self_test():
     assert run_name({"lr": 0.01, "seed": 1}) == "lr0.01_seed1", run_name({"lr": 0.01, "seed": 1})
     print("[3] run_name ... OK")
 
+    # 4) presets include both architectures and the essential training sweeps
+    lr_arch = preset_grid("lr_arch", base_cfg)
+    assert lr_arch == {"lr": [0.003, 0.01, 0.03], "arch": ["small", "large"]}, lr_arch
+    essential = preset_grid("essential", base_cfg)
+    assert set(essential) == {"lr", "arch", "weight_decay", "dropout"}, essential
+    full = preset_grid("full", base_cfg)
+    assert set(full) == {"lr", "arch", "weight_decay", "dropout", "n_segment", "shift_div"}, full
+    print("[4] named presets ... OK")
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         frames_dir, splits_dir = make_dummy_dataset(tmp, videos_per_class=2, num_frames=8)
         base_cfg.update(frames_dir=str(frames_dir), splits_dir=str(splits_dir))
         grid = parse_grid(["lr=0.01,0.02"], base_cfg)
 
-        # 4) sweep: one folder per run with its own config + checkpoints, sorted summary
+        # 5) sweep: one folder per run with its own config + checkpoints, sorted summary
         rows = sweep(base_cfg, grid, tmp / "runs")
         assert sorted(r["name"] for r in rows) == ["lr0.01", "lr0.02"], f"bad rows {rows}"
+        assert all(r["val_model_clip_ms"] > 0 for r in rows), f"latency missing: {rows}"
         accs = [r["val_accuracy"] for r in rows]
         assert accs == sorted(accs, reverse=True), f"summary not sorted: {accs}"
         for lr in (0.01, 0.02):
@@ -196,20 +241,28 @@ def _self_test():
                 f"{run_dir}: wrong saved config")
             assert (run_dir / "best.pt").is_file() and (run_dir / "last.pt").is_file(), (
                 f"{run_dir}: checkpoints missing")
+            assert not (run_dir / "test_metrics.json").exists(), "a sweep must not use test"
         with open(tmp / "runs" / "summary.csv", newline="", encoding="utf-8") as f:
             csv_rows = list(csv.DictReader(f))
         assert [r["name"] for r in csv_rows] == [r["name"] for r in rows], "CSV != returned rows"
-        print("[4] sweep folders + summary ... OK")
+        print("[5] sweep folders + summary ... OK")
 
-        # 5) running again skips finished runs (checkpoints are not rewritten)
+        # 6) running again skips finished runs (checkpoints are not rewritten)
         mtime = (tmp / "runs" / "lr0.01" / "best.pt").stat().st_mtime_ns
         again = sweep(base_cfg, grid, tmp / "runs")
         assert again == rows, "resumed sweep gave different results"
         assert (tmp / "runs" / "lr0.01" / "best.pt").stat().st_mtime_ns == mtime, (
             "a finished run was trained again")
-        print("[5] resume skips finished runs ... OK")
+        print("[6] resume skips finished runs ... OK")
 
-    print("All 5 checks passed.")
+        # 7) a run that stopped after some of its epochs is trained again, not skipped
+        (tmp / "runs" / "lr0.01" / "history.json").write_text("[]", encoding="utf-8")
+        sweep(base_cfg, grid, tmp / "runs")
+        redone = json.loads((tmp / "runs" / "lr0.01" / "history.json").read_text(encoding="utf-8"))
+        assert len(redone) == base_cfg["epochs"], "an interrupted run was skipped as finished"
+        print("[7] interrupted run trained again ... OK")
+
+    print("All 7 checks passed.")
 
 
 def main():
@@ -220,8 +273,10 @@ def main():
     """
     parser = argparse.ArgumentParser(description="Hyperparameter sweep over config values")
     parser.add_argument("--config", default="config.yaml", help="base YAML config")
-    parser.add_argument("--grid", nargs="+", default=DEFAULT_GRID,
-                        help="values to try, as key=v1,v2 (default: %(default)s)")
+    parser.add_argument("--preset", choices=tuple(SWEEP_PRESETS),
+                        help="named sweep: quick, lr_arch, essential (default), or full")
+    parser.add_argument("--grid", nargs="+",
+                        help="custom values to try, as key=v1,v2 (overrides --preset)")
     parser.add_argument("--runs-dir", default="runs", help="folder for the run folders")
     parser.add_argument("--self-test", action="store_true", help="run the self-test and exit")
     args = parser.parse_args()
@@ -229,7 +284,12 @@ def main():
         _self_test()
         return
     base_cfg = load_config(args.config)
-    sweep(base_cfg, parse_grid(args.grid, base_cfg), args.runs_dir)
+    if args.grid is not None:
+        grid_items = args.grid
+        grid = parse_grid(grid_items, base_cfg)
+    else:
+        grid = preset_grid(args.preset or "essential", base_cfg)
+    sweep(base_cfg, grid, args.runs_dir)
 
 
 if __name__ == "__main__":

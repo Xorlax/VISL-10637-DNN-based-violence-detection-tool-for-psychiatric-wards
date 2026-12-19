@@ -2,12 +2,14 @@
 Shared helpers for train.py, test.py, infer.py, benchmark.py and dataset.py.
 
 Only code used by more than one file lives here: config loading, seeding, device choice,
-model building / checkpoint loading, evaluation, metrics, and the split-CSV format.
+model building / checkpoint loading, latency measurement, evaluation, metrics, and the
+split-CSV format.
 """
 
 import csv
 import random
 import tempfile
+import time
 from pathlib import Path
 
 import cv2  # type: ignore[import-not-found,import-untyped]
@@ -30,6 +32,14 @@ REQUIRED_KEYS = (
     "infer_clip_seconds",
 )
 
+# optional config keys and their defaults (load_config fills them in)
+OPTIONAL_DEFAULTS = {
+    "select_by": "accuracy",      # val score that chooses best.pt: accuracy / balanced_accuracy
+    "strong_aug": False,          # training: scale jitter + mild color jitter (dataset.py)
+    "nonfight_pool": "",          # training: CSV with more clips of one class; every epoch
+                                  # draws new clips of it (dataset.draw_from_pool)
+}
+
 # frame files inside each video folder: 000000.jpg, 000001.jpg, ...
 FRAME_NAME_FORMAT = "{:06d}.jpg"
 
@@ -47,7 +57,8 @@ def load_config(path):
         path (str or Path): Path to the YAML config.
 
     Returns:
-        dict: The config, keys as in config.yaml.
+        dict: The config, keys as in config.yaml; missing optional keys get their default
+            (OPTIONAL_DEFAULTS).
 
     Raises:
         KeyError: If a required key is missing.
@@ -62,7 +73,7 @@ def load_config(path):
         raise KeyError(f"{path}: missing config keys {missing}")
     if len(cfg["classes"]) < 2:
         raise ValueError(f"{path}: need at least 2 classes, got {cfg['classes']}")
-    return cfg
+    return {**OPTIONAL_DEFAULTS, **cfg}
 
 
 def set_seed(seed):
@@ -137,10 +148,125 @@ def load_checkpoint(path, device):
 
 
 # ---------------------------------------------------------------------------
+# Latency
+# ---------------------------------------------------------------------------
+class LatencyMeter:
+    """Stopwatch for a loop whose iterations consist of named stages (data, model, ...).
+
+    Usage:
+        meter = LatencyMeter(device)
+        meter.start()
+        for clips, labels in loader:
+            meter.lap("data")          # time since start() or the previous lap
+            logits = model(clips)
+            meter.lap("model")
+            meter.stop(len(labels))    # iteration done; the clock restarts for the next one
+        meter.summary()
+
+    Args:
+        device (torch.device, optional): If it is a GPU, every clock reading first waits for
+            the GPU to finish, because GPU calls return before the work is done. Default None.
+    """
+
+    def __init__(self, device=None):
+        self._sync = device is not None and device.type == "cuda"
+        self._iterations = []        # (stage -> ms (dict), number of clips (int))
+        self._stages = {}
+        self._begin = self._last = self._end = None
+
+    def _now(self):
+        if self._sync:
+            torch.cuda.synchronize()
+        return time.perf_counter()
+
+    def start(self):
+        """Start timing an iteration; an unfinished one is dropped.
+
+        Returns:
+            None
+        """
+        self._stages = {}
+        self._last = self._now()
+        if self._begin is None:
+            self._begin = self._last
+
+    def lap(self, stage):
+        """Assign the time since start() or the previous lap() to `stage`.
+
+        Args:
+            stage (str): Stage name.
+
+        Returns:
+            None
+        """
+        now = self._now()
+        self._stages[stage] = (now - self._last) * 1000
+        self._last = now
+
+    def stop(self, clips):
+        """Finish the iteration and start the next one.
+
+        Args:
+            clips (int): Clips processed in this iteration (the batch size).
+
+        Returns:
+            None
+        """
+        self._iterations.append((self._stages, clips))
+        self.start()
+        self._end = self._last
+
+    def summary(self):
+        """Latency statistics of all finished iterations.
+
+        The first iteration is left out of the statistics (unless it is the only one): it
+        includes starting the DataLoader workers and the GPU warm-up.
+
+        Returns:
+            dict: iterations (int, how many the statistics cover), seconds (float, wall time
+                of the whole loop, first iteration included) and stages: stage name -> dict
+                of mean_ms, median_ms, p95_ms (per iteration, i.e. per batch) and per_clip_ms
+                (time / clips). The stage "total" is the sum of the stages.
+
+        Raises:
+            ValueError: If no iteration was finished.
+        """
+        if not self._iterations:
+            raise ValueError("no finished iterations to summarize")
+        used = self._iterations[1:] or self._iterations
+        clips = sum(n for _, n in used)
+        times = {stage: [stages[stage] for stages, _ in used] for stage in used[0][0]}
+        times["total"] = [sum(stages.values()) for stages, _ in used]
+        return {"iterations": len(used), "seconds": self._end - self._begin,
+                "stages": {stage: {"mean_ms": float(np.mean(ms)),
+                                   "median_ms": float(np.median(ms)),
+                                   "p95_ms": float(np.percentile(ms, 95)),
+                                   "per_clip_ms": sum(ms) / clips}
+                           for stage, ms in times.items()}}
+
+
+def format_latency(latency):
+    """One-line text of a latency summary.
+
+    Args:
+        latency (dict): Output of LatencyMeter.summary.
+
+    Returns:
+        str: E.g. "5.10 ms/clip (data 0.10, model 5.00), per batch: median 40.8 ms, ...".
+    """
+    total = latency["stages"]["total"]
+    parts = ", ".join(f"{stage} {ms['per_clip_ms']:.2f}"
+                      for stage, ms in latency["stages"].items() if stage != "total")
+    return (f"{total['per_clip_ms']:.2f} ms/clip ({parts}), per batch: "
+            f"median {total['median_ms']:.1f} ms, p95 {total['p95_ms']:.1f} ms; "
+            f"{latency['seconds']:.1f} s in all")
+
+
+# ---------------------------------------------------------------------------
 # Evaluation and metrics
 # ---------------------------------------------------------------------------
 @torch.no_grad()
-def evaluate(model, loader, criterion, device):
+def evaluate(model, loader, criterion, device, latency=None):
     """Run the model over a whole loader and collect predictions.
 
     Args:
@@ -148,6 +274,8 @@ def evaluate(model, loader, criterion, device):
         loader (DataLoader): Yields (clips (B, T, 3, H, W) float, labels (B,) long).
         criterion (nn.Module): Loss, e.g. nn.CrossEntropyLoss().
         device (torch.device): Device the model is on.
+        latency (LatencyMeter, optional): Gets the time per batch of the stages data
+            (waiting for the DataLoader), transfer (copy to the device) and model (forward).
 
     Returns:
         tuple:
@@ -158,12 +286,18 @@ def evaluate(model, loader, criterion, device):
     model.eval()
     total_loss = 0.0
     all_preds, all_labels = [], []
+    latency = LatencyMeter(device) if latency is None else latency
+    latency.start()
     for clips, labels in loader:
+        latency.lap("data")
         clips, labels = clips.to(device), labels.to(device)
+        latency.lap("transfer")
         logits = model(clips)                                  # (B, K)
+        latency.lap("model")
         total_loss += criterion(logits, labels).item() * labels.shape[0]
         all_preds.append(logits.argmax(dim=1).cpu())
         all_labels.append(labels.cpu())
+        latency.stop(labels.shape[0])
     preds = torch.cat(all_preds)     # (N,)
     labels = torch.cat(all_labels)   # (N,)
     return total_loss / labels.shape[0], preds, labels
@@ -182,7 +316,10 @@ def compute_metrics(preds, labels, num_classes, positive_class=1):
     Returns:
         dict: accuracy, precision, recall, f1 (floats in [0, 1]) and
             confusion_matrix (K x K list of ints, rows = true class, columns = predicted).
-            Precision / recall are 0.0 when their denominator is 0.
+            Precision / recall are 0.0 when their denominator is 0. Also class_accuracy
+            (list of K floats: the share of each true class that is predicted correctly, 0.0
+            for a class without clips) and balanced_accuracy (mean over the classes that have
+            clips), which doesn't depend on how common each class is.
 
     Raises:
         AssertionError: If preds and labels have different shapes or are empty.
@@ -201,11 +338,16 @@ def compute_metrics(preds, labels, num_classes, positive_class=1):
     precision = true_pos / predicted_pos if predicted_pos > 0 else 0.0
     recall = true_pos / actual_pos if actual_pos > 0 else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
+    class_accuracy = [row[k] / sum(row) if sum(row) > 0 else 0.0
+                      for k, row in enumerate(confusion.tolist())]
+    present = [acc for acc, row in zip(class_accuracy, confusion.tolist()) if sum(row) > 0]
     return {
         "accuracy": confusion.trace().item() / labels.numel(),
         "precision": precision,
         "recall": recall,
         "f1": f1,
+        "class_accuracy": class_accuracy,
+        "balanced_accuracy": sum(present) / len(present),
         "confusion_matrix": confusion.tolist(),
     }
 
@@ -307,7 +449,8 @@ if __name__ == "__main__":
         full_cfg = {key: 0 for key in REQUIRED_KEYS}
         full_cfg["classes"] = ["NonFight", "Fight"]
         (tmp / "ok.yaml").write_text(yaml.safe_dump(full_cfg), encoding="utf-8")
-        assert load_config(tmp / "ok.yaml") == full_cfg, "loaded config differs from written one"
+        assert load_config(tmp / "ok.yaml") == {**OPTIONAL_DEFAULTS, **full_cfg}, (
+            "loaded config differs from written one + defaults")
         broken_cfg = dict(full_cfg)
         del broken_cfg["lr"]
         (tmp / "broken.yaml").write_text(yaml.safe_dump(broken_cfg), encoding="utf-8")
@@ -339,6 +482,10 @@ if __name__ == "__main__":
         assert abs(m["accuracy"] - 0.6) < 1e-9, f"accuracy wrong: {m['accuracy']}"
         for key in ("precision", "recall", "f1"):
             assert abs(m[key] - 2 / 3) < 1e-9, f"{key} wrong: {m[key]}"
+        assert m["class_accuracy"] == [1 / 2, 2 / 3], f"class accuracy wrong: {m}"
+        assert abs(m["balanced_accuracy"] - 7 / 12) < 1e-9, f"balanced accuracy wrong: {m}"
+        one = compute_metrics(torch.tensor([1, 0]), torch.tensor([1, 1]), num_classes=2)
+        assert one["balanced_accuracy"] == 0.5, f"a class without clips must not count: {one}"
         print("[4] compute_metrics known values ... OK")
 
         # 5) write_split_csv + make_dummy_dataset write the expected files
@@ -359,9 +506,13 @@ if __name__ == "__main__":
         targets = torch.tensor([0, 1, 0, 1, 0, 1])
         loader = torch.utils.data.DataLoader(
             torch.utils.data.TensorDataset(clips, targets), batch_size=4)
-        loss, preds, labels = evaluate(model, loader, nn.CrossEntropyLoss(), torch.device("cpu"))
+        meter = LatencyMeter(torch.device("cpu"))
+        loss, preds, labels = evaluate(model, loader, nn.CrossEntropyLoss(), torch.device("cpu"),
+                                       meter)
         assert preds.shape == (6,) and torch.equal(labels, targets), "evaluate output wrong"
         assert np.isfinite(loss) and loss > 0, f"loss should be finite and positive, got {loss}"
+        assert list(meter.summary()["stages"]) == ["data", "transfer", "model", "total"], (
+            f"bad latency stages {meter.summary()}")
         print("[6] build_model + evaluate ... OK")
 
         # 7) load_checkpoint restores exactly the saved weights
@@ -389,4 +540,30 @@ if __name__ == "__main__":
         assert round(fps) == 25, f"expected 25 fps, got {fps}"
         print("[8] write_dummy_video ... OK")
 
-    print("All 8 checks passed.")
+    # 9) LatencyMeter: the slow first iteration is left out, sleeps are assigned to their stage
+    meter = LatencyMeter()
+    try:
+        meter.summary()
+        raise RuntimeError("expected ValueError without iterations")
+    except ValueError:
+        pass
+    meter.start()
+    for load_s, model_s in ((0.2, 0.0), (0.01, 0.03), (0.01, 0.03)):
+        time.sleep(load_s)
+        meter.lap("data")
+        time.sleep(model_s)
+        meter.lap("model")
+        meter.stop(2)
+    latency = meter.summary()
+    stages = latency["stages"]
+    assert latency["iterations"] == 2 and latency["seconds"] >= 0.28, f"bad summary {latency}"
+    assert 10 <= stages["data"]["mean_ms"] < 100, f"first iteration not left out: {stages}"
+    assert stages["model"]["mean_ms"] >= 30, f"model sleep not measured: {stages}"
+    assert abs(stages["total"]["mean_ms"] - stages["data"]["mean_ms"]
+               - stages["model"]["mean_ms"]) < 1e-6, f"total is not the sum: {stages}"
+    assert abs(stages["total"]["per_clip_ms"] - stages["total"]["mean_ms"] / 2) < 1e-6, (
+        f"per-clip time should be half the batch time: {stages}")
+    assert format_latency(latency).count("ms/clip") == 1, format_latency(latency)
+    print("[9] LatencyMeter ... OK")
+
+    print("All 9 checks passed.")

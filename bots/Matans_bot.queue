@@ -1,0 +1,8 @@
+# Matans_bot: stability and time.   run name | code folder | changes to config_rose.yaml
+0_baseline             | code_v1 |
+1_seed2                | code_v1 | seed=2
+2_batch_size_16        | code_v1 | batch_size=16
+3_n_segment_16         | code_v1 | n_segment=16
+4_causal_shift         | code_v1 | causal_shift=true
+5_lr_0.005             | code_v1 | lr=0.005
+6_arch_small           | code_v1 | arch=small

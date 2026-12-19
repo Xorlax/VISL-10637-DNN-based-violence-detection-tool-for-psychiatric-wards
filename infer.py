@@ -9,6 +9,10 @@ model classifies the window and the label is drawn on the video.
 The whole window is re-run each time, so the bidirectional shift works as in training.
 (TSM's online mode, which caches shifted features and needs causal_shift=True, is not used.)
 
+Latency: when the source ends (or after q), the time to read a frame and the time from a new
+frame to its label (preprocess + model) are printed and saved to
+results_dir/infer_latency.json. Reading from a webcam includes waiting for the camera.
+
 Usage:
     python infer.py --source path/to/video.mp4   [--config config.yaml] [--checkpoint ...]
     python infer.py --source 0                   (webcam 0; press q to quit)
@@ -16,6 +20,7 @@ Usage:
 """
 
 import argparse
+import json
 import tempfile
 import time
 from collections import deque
@@ -26,7 +31,8 @@ import torch  # type: ignore[import-not-found,import-untyped]
 
 from dataset import transform_clip
 from prepare_data import resize_short_side
-from utils import build_model, get_device, load_checkpoint, load_config, set_seed, write_dummy_video
+from utils import (LatencyMeter, build_model, format_latency, get_device, load_checkpoint,
+                   load_config, set_seed, write_dummy_video)
 
 
 WINDOW_NAME = "violence detection (q = quit)"
@@ -86,7 +92,8 @@ def classify_clip(model, frames, device):
     return model(clip).softmax(dim=1)[0].cpu()                  # (K,)
 
 
-def run(model, train_cfg, source, clip_seconds, device, fps=None, display=True):
+def run(model, train_cfg, source, clip_seconds, device, fps=None, display=True,
+        latency_path=None):
     """Read a video / webcam, classify a sliding window of frames, optionally show it.
 
     Args:
@@ -98,6 +105,9 @@ def run(model, train_cfg, source, clip_seconds, device, fps=None, display=True):
         device (torch.device): Device the model is on.
         fps (float, optional): Frame rate to assume; None = read it from the video.
         display (bool): Show the video with the label drawn on it. Default True.
+        latency_path (str or Path, optional): JSON file for the latency: read (per video
+            frame), predict (per prediction, stages preprocess and model) and budget_ms (time
+            between two predictions in a live video; predict must stay below it).
 
     Returns:
         list of tuple: (frame_index (int), probs (Tensor, (K,))) for every prediction.
@@ -120,18 +130,26 @@ def run(model, train_cfg, source, clip_seconds, device, fps=None, display=True):
     predictions = []
     text, color = "collecting frames...", NEGATIVE_COLOR
     frame_index = 0
+    read_meter, predict_meter = LatencyMeter(), LatencyMeter(device)
     start = time.perf_counter()
     while True:
+        read_meter.start()
         ok, frame = cap.read()                  # (H, W, 3), uint8, BGR
         if not ok:
             break
+        read_meter.lap("read")
+        read_meter.stop(1)
 
         # add every step-th frame to the window; classify once the window is full
         if frame_index % step == 0:
+            predict_meter.start()
             window.append(preprocess_frame(frame, train_cfg["frame_short_side"],
                                            train_cfg["image_size"]))
+            predict_meter.lap("preprocess")
             if len(window) == n_segment:
                 probs = classify_clip(model, window, device)
+                predict_meter.lap("model")
+                predict_meter.stop(1)
                 predictions.append((frame_index, probs))
                 pred = probs.argmax().item()
                 text = f"{classes[pred]} {probs[pred]:.2f}"
@@ -149,6 +167,23 @@ def run(model, train_cfg, source, clip_seconds, device, fps=None, display=True):
     cap.release()
     if display:
         cv2.destroyAllWindows()
+
+    if predictions:
+        latency = {"device": str(device), "budget_ms": 1000 * step / fps,
+                   "read": read_meter.summary(), "predict": predict_meter.summary()}
+        read, predict = latency["read"]["stages"]["read"], latency["predict"]["stages"]
+        print(f"latency read    (per video frame): median {read['median_ms']:.1f} ms, "
+              f"p95 {read['p95_ms']:.1f} ms")
+        print(f"latency predict (new frame to label): median {predict['total']['median_ms']:.1f} "
+              f"ms, p95 {predict['total']['p95_ms']:.1f} ms (median preprocess "
+              f"{predict['preprocess']['median_ms']:.1f}, model {predict['model']['median_ms']:.1f}"
+              f"); a new prediction is due every {latency['budget_ms']:.0f} ms")
+        if latency_path is not None:
+            Path(latency_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(latency_path).write_text(json.dumps(latency, indent=2), encoding="utf-8")
+            print(f"saved {latency_path}")
+    else:
+        print("no latency: the video is too short for a prediction")
     return predictions
 
 
@@ -193,10 +228,16 @@ def _self_test():
         video = Path(tmp) / "v.avi"
         write_dummy_video(video, num_frames=40, height=40, width=60, fps=25)
         preds = run(model, train_cfg, str(video), clip_seconds=1.0, device=device,
-                    display=False)
+                    display=False, latency_path=Path(tmp) / "res" / "latency.json")
         frames = [i for i, _ in preds]
         assert frames == [18, 24, 30, 36], f"predictions at frames {frames}"
-        print("[4] run sliding window ... OK")
+        latency = json.loads((Path(tmp) / "res" / "latency.json").read_text(encoding="utf-8"))
+        # the first of the 40 reads / 4 predictions is left out of the statistics
+        assert (latency["read"]["iterations"], latency["predict"]["iterations"]) == (39, 3), (
+            f"bad latency counts {latency}")
+        assert list(latency["predict"]["stages"]) == ["preprocess", "model", "total"], latency
+        assert abs(latency["budget_ms"] - 240) < 1e-6, f"6 frames at 25 fps = 240 ms: {latency}"
+        print("[4] run sliding window + latency ... OK")
 
         # 5) a missing source fails loudly
         try:
@@ -235,7 +276,8 @@ def main():
     model, ckpt = load_checkpoint(args.checkpoint or Path(cfg["checkpoint_dir"]) / "best.pt",
                                   device)
     source = int(args.source) if args.source.isdigit() else args.source
-    run(model, ckpt["config"], source, cfg["infer_clip_seconds"], device, fps=args.fps)
+    run(model, ckpt["config"], source, cfg["infer_clip_seconds"], device, fps=args.fps,
+        latency_path=Path(cfg["results_dir"]) / "infer_latency.json")
 
 
 if __name__ == "__main__":

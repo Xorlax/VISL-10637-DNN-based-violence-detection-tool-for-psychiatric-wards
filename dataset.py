@@ -14,6 +14,7 @@ Clip shape convention: (T, 3, H, W), T = n_segment; a DataLoader batches it to (
 """
 
 import csv
+import random
 import tempfile
 from pathlib import Path
 
@@ -29,6 +30,11 @@ from utils import FRAME_NAME_FORMAT, SPLIT_CSV_HEADER, make_dummy_dataset, set_s
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 FLIP_PROB = 0.5
+
+# strong augmentation (config strong_aug); every frame of a clip gets the same values
+CROP_SCALE = (0.66, 1.0)         # crop side / short side of the frame (TSM's smallest is 0.66)
+COLOR_JITTER = 0.2               # brightness, contrast, saturation factors in 1 +- this
+GRAY_WEIGHTS = (0.299, 0.587, 0.114)
 
 
 def read_split_csv(path):
@@ -97,16 +103,85 @@ def load_frames(video_dir, indices):
     return torch.stack(frames)   # (T, 3, H, W)
 
 
-def transform_clip(clip, size, train):
+def draw_from_pool(videos, pool, rng):
+    """Replace the clips of one class by a new random choice of windows of the same videos.
+
+    Every source video keeps its number of clips, so the class balance and the weight of every
+    video stay the same; only the windows change.
+
+    Args:
+        videos (list of tuple): Training clips (video_id, label, num_frames).
+        pool (list of tuple): All clips of one class, in the same form. The source video is
+            the name up to "_t<start time>", e.g. fight_0002 for .../fight_0002_t0007500.
+        rng (random.Random): Random generator.
+
+    Returns:
+        list of tuple: The clips of the other classes, then the drawn ones.
+
+    Raises:
+        ValueError: If the pool has several classes, clips of another split, or fewer clips
+            of a source video than `videos`.
+    """
+    def source(video_id):
+        return video_id.rsplit("/", 1)[-1].rsplit("_t", 1)[0]
+
+    labels = {label for _, label, _ in pool}
+    if len(labels) != 1 or any(not video_id.startswith("train") for video_id, _, _ in pool):
+        raise ValueError(f"the pool must hold train clips of one class, got labels {labels}")
+    by_source = {}
+    for row in sorted(pool):
+        by_source.setdefault(source(row[0]), []).append(row)
+    wanted = {}
+    for video_id, label, _ in videos:
+        if label in labels:
+            wanted[source(video_id)] = wanted.get(source(video_id), 0) + 1
+    drawn = []
+    for name, count in sorted(wanted.items()):
+        if len(by_source.get(name, [])) < count:
+            raise ValueError(f"the pool has fewer than {count} clips of {name}")
+        drawn += rng.sample(by_source[name], count)
+    return [row for row in videos if row[1] not in labels] + drawn
+
+
+def jitter_clip(clip, size):
+    """Random crop of random size, resized to a square, and a mild random color change.
+
+    Args:
+        clip (Tensor): (T, 3, H, W), uint8.
+        size (int): Output height and width.
+
+    Returns:
+        Tensor: (T, 3, size, size), float32 in [0, 255]. All frames get the same crop and the
+            same color factors (the contrast pivot is the mean of the whole clip).
+    """
+    _, _, h, w = clip.shape
+    side = round(np.random.uniform(*CROP_SCALE) * min(h, w))
+    top, left = np.random.randint(h - side + 1), np.random.randint(w - side + 1)
+    out = clip[:, :, top:top + side, left:left + side].float()
+    out = torch.nn.functional.interpolate(out, size=(size, size), mode="bilinear",
+                                          align_corners=False, antialias=True)
+    brightness, contrast, saturation = (
+        float(f) for f in np.random.uniform(1 - COLOR_JITTER, 1 + COLOR_JITTER, size=3))
+    weights = torch.tensor(GRAY_WEIGHTS).view(1, 3, 1, 1)   # (1, 3, 1, 1)
+    out = out * brightness
+    mean = (out * weights).sum(dim=1).mean()                # scalar, the whole clip
+    out = mean + contrast * (out - mean)
+    gray = (out * weights).sum(dim=1, keepdim=True)         # (T, 1, size, size)
+    return (gray + saturation * (out - gray)).clamp(0, 255)
+
+
+def transform_clip(clip, size, train, strong_aug=False):
     """Crop to a square, optionally flip, and normalize a clip; same crop/flip for every frame.
 
-    Train: random crop + random horizontal flip. Eval: center crop.
+    Train: random crop (with strong_aug: jitter_clip) + random horizontal flip. Eval: center
+    crop.
     Every frame gets the same crop and flip, so motion between frames is kept.
 
     Args:
         clip (Tensor): (T, 3, H, W), uint8, with H >= size and W >= size.
         size (int): Output height and width.
         train (bool): Use the random (training) augmentation.
+        strong_aug (bool): Add scale and color jitter; only used with train. Default False.
 
     Returns:
         Tensor: (T, 3, size, size), float32, ImageNet-normalized.
@@ -118,12 +193,15 @@ def transform_clip(clip, size, train):
     assert h >= size and w >= size, f"frames are {h}x{w}, smaller than the crop size {size}"
 
     # crop
-    if train:
-        top = np.random.randint(h - size + 1)
-        left = np.random.randint(w - size + 1)
+    if train and strong_aug:
+        clip = jitter_clip(clip, size)                        # (T, 3, size, size)
     else:
-        top, left = (h - size) // 2, (w - size) // 2
-    clip = clip[:, :, top:top + size, left:left + size]   # (T, 3, size, size)
+        if train:
+            top = np.random.randint(h - size + 1)
+            left = np.random.randint(w - size + 1)
+        else:
+            top, left = (h - size) // 2, (w - size) // 2
+        clip = clip[:, :, top:top + size, left:left + size]   # (T, 3, size, size)
 
     # flip
     if train and np.random.rand() < FLIP_PROB:
@@ -144,18 +222,20 @@ class VideoDataset(Dataset):
         n_segment (int): T, frames per clip.
         image_size (int): Square crop size fed to the model.
         train (bool): Random sampling + augmentation (True) or deterministic (False).
+        strong_aug (bool): Stronger training augmentation (see transform_clip). Default False.
 
     Item:
         tuple: clip (Tensor, (T, 3, image_size, image_size), float, normalized),
             label (int).
     """
 
-    def __init__(self, csv_path, frames_dir, n_segment, image_size, train):
+    def __init__(self, csv_path, frames_dir, n_segment, image_size, train, strong_aug=False):
         self.videos = read_split_csv(csv_path)
         self.frames_dir = Path(frames_dir)
         self.n_segment = n_segment
         self.image_size = image_size
         self.train = train
+        self.strong_aug = strong_aug
 
     def __len__(self):
         """Number of videos in the split.
@@ -177,7 +257,7 @@ class VideoDataset(Dataset):
         video_id, label, num_frames = self.videos[index]
         indices = sample_indices(num_frames, self.n_segment, self.train)
         clip = load_frames(self.frames_dir / video_id, indices)       # (T, 3, H, W), uint8
-        return transform_clip(clip, self.image_size, self.train), label
+        return transform_clip(clip, self.image_size, self.train, self.strong_aug), label
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +304,38 @@ if __name__ == "__main__":
     except AssertionError:
         pass
     print("[5] too-small frames rejected ... OK")
+
+    # 5b) strong augmentation: shape, the same for every frame, different from call to call,
+    #     close to the original colors, and without effect in eval mode
+    out = transform_clip(clip, 64, train=True, strong_aug=True)
+    assert out.shape == (4, 3, 64, 64) and out.dtype == torch.float32, f"bad output {out.shape}"
+    assert all(torch.allclose(out[0], out[t]) for t in range(4)), "frames were changed differently"
+    assert not torch.allclose(out, transform_clip(clip, 64, True, True)), "augmentation not random"
+    gray = torch.full((2, 3, 72, 80), 100, dtype=torch.uint8)
+    values = torch.stack([jitter_clip(gray, 64) for _ in range(200)])
+    assert 79.9 < values.min() < 90 and 110 < values.max() < 120.1, (
+        f"gray 100 should become 80 to 120: {values.min()} to {values.max()}")
+    assert torch.equal(transform_clip(clip, 64, False, True), transform_clip(clip, 64, False)), (
+        "strong_aug must not change the evaluation")
+    print("[5b] strong augmentation ... OK")
+
+    # 5c) draw_from_pool: same clips per video, other class untouched, new choice every time
+    videos = [("train/Fight/f1_t0", 1, 8), ("train/NonFight/f1_t1", 0, 8),
+              ("train/NonFight/f2_t0", 0, 8), ("train/NonFight/f2_t1", 0, 8)]
+    pool = [(f"train_pool/NonFight/f{v}_t{i}", 0, 8) for v in (1, 2, 3) for i in range(20)]
+    rng = random.Random(0)
+    first, second = (draw_from_pool(videos, pool, rng) for _ in range(2))
+    for rows in (first, second):
+        assert rows[0] == videos[0] and len(set(rows)) == 4, f"bad draw {rows}"
+        assert [r[0].split("/")[-1][:2] for r in rows[1:]] == ["f1", "f2", "f2"], f"bad {rows}"
+    assert first != second, "every draw should be different"
+    for bad in (pool[:20], pool + [("train/Fight/f1_t9", 1, 8)], [("val/NonFight/f1_t1", 0, 8)]):
+        try:
+            draw_from_pool(videos, bad, rng)
+            raise RuntimeError(f"expected ValueError for the pool {bad[:2]}")
+        except ValueError:
+            pass
+    print("[5c] draw_from_pool ... OK")
 
     with tempfile.TemporaryDirectory() as tmp:
         frames_dir, splits_dir = make_dummy_dataset(tmp, videos_per_class=2, num_frames=8)

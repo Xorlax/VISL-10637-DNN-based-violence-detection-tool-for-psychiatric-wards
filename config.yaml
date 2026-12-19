@@ -36,5 +36,5 @@ checkpoint_dir: checkpoints  # last.pt and best.pt
 results_dir: results         # test.py metrics
 
 # ---------------------------------------------------------------- inference
-infer_clip_seconds: 5.0      # time span covered by one T-frame clip in infer.py
-                             # (match the length of the training videos; RWF-2000 = 5 s)
+infer_clip_seconds: 2.5      # time span covered by one T-frame clip in infer.py
+                             # (match the length of the training videos; ROSE clips = 2.5 s, RWF-2000 = 5 s)
