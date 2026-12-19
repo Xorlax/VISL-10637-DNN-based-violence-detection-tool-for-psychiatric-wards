@@ -6,3 +6,4 @@
 4_causal_shift         | code_v1 | causal_shift=true
 5_lr_0.005             | code_v1 | lr=0.005
 6_arch_small           | code_v1 | arch=small
+7_n_segment_16_seed2   | code_v1 | n_segment=16 seed=2

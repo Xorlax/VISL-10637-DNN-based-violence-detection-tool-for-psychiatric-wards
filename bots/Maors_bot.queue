@@ -5,3 +5,4 @@
 4_strong_aug           | code_v2 | strong_aug=true
 5_strong_aug_redraw    | code_v2 | strong_aug=true nonfight_pool=data/rose_splits/train_nonfight_pool.csv
 6_strong_aug_seed1     | code_v2 | strong_aug=true seed=1
+7_n_segment_16_seed1   | code_v1 | n_segment=16 seed=1

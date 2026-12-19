@@ -2,7 +2,11 @@
 data/
 checkpoints/
 results/
-runs/
+# runs: only the summary and the learning curves are kept
+runs/**
+!runs/**/
+!runs/bots/summary.csv
+!runs/bots/*/*/learning_curves.png
 
 # python
 __pycache__/
@@ -13,5 +17,25 @@ __pycache__/
 .idea/
 Thumbs.db
 .DS_Store
-*
-!.gitignore
+
+# dataset (never push)
+ROSE_mpeg/
+ROSE_mpeg_100/
+groundtruth.json
+*.mpeg
+*.mpg
+*.mp4
+*.avi
+
+# model weights and archives
+*.pt
+*.pth
+*.tar
+
+# Python installation
+miniforge3/
+Miniforge3-*.sh
+
+# bots: logs and packed data
+bots/logs/
+bots/stage/
