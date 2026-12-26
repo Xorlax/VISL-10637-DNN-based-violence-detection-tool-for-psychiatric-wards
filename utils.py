@@ -38,6 +38,16 @@ OPTIONAL_DEFAULTS = {
     "strong_aug": False,          # training: scale jitter + mild color jitter (dataset.py)
     "nonfight_pool": "",          # training: CSV with more clips of one class; every epoch
                                   # draws new clips of it (dataset.draw_from_pool)
+    "input_size": [],             # [height, width], e.g. [256, 455]: the whole frame is
+                                  # letterboxed to this size, no crop and no scale/color jitter
+                                  # (dataset.transform_clip); [] = square crop of image_size
+    "random_frames": True,        # training: a random frame per segment (False = the center
+                                  # frame, as in val/test)
+    "ema": False,                 # keep an exponential moving average (EMA) of the weights;
+                                  # val, best.pt / last.pt and the test use the EMA weights
+    "ema_decay": 0.999,           # EMA: weight of the old average at every optimizer step
+    "split_shares": [],           # e.g. [0.6, 0.2, 0.2]: train.py and test.py stop if the split
+                                  # breaks the rules in dataset.check_split; [] = no check
 }
 
 # frame files inside each video folder: 000000.jpg, 000001.jpg, ...

@@ -57,23 +57,26 @@ def frame_step(fps, clip_seconds, n_segment):
     return max(1, round(fps * clip_seconds / n_segment))
 
 
-def preprocess_frame(frame, short_side, size):
+def preprocess_frame(frame, short_side, size, input_size=None):
     """Turn one OpenCV frame into a model-ready frame, exactly as in training.
 
-    Training frames are resized by prepare_data.py and then center-cropped and normalized
-    by dataset.transform_clip (eval mode); the same two functions are used here.
+    Training frames are resized by prepare_data.py and then letterboxed (or, for old
+    checkpoints, center-cropped) and normalized by dataset.transform_clip (eval mode); the
+    same two functions are used here.
 
     Args:
         frame (np.ndarray): (H, W, 3), uint8, BGR.
         short_side (int): Resize target of the shorter side (config frame_short_side).
-        size (int): Square crop size (config image_size).
+        size (int): Square crop size (config image_size), used without input_size.
+        input_size (list of int, optional): [height, width] (config input_size): letterbox
+            the whole frame to this size.
 
     Returns:
-        Tensor: (3, size, size), float, RGB, ImageNet-normalized.
+        Tensor: (3, height, width) or (3, size, size), float, RGB, ImageNet-normalized.
     """
     rgb = cv2.cvtColor(resize_short_side(frame, short_side), cv2.COLOR_BGR2RGB)   # (H', W', 3)
     clip = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0)    # (1, 3, H', W'), uint8
-    return transform_clip(clip, size, train=False)[0]              # (3, size, size)
+    return transform_clip(clip, size, train=False, input_size=input_size)[0]   # (3, H, W)
 
 
 @torch.no_grad()
@@ -144,7 +147,8 @@ def run(model, train_cfg, source, clip_seconds, device, fps=None, display=True,
         if frame_index % step == 0:
             predict_meter.start()
             window.append(preprocess_frame(frame, train_cfg["frame_short_side"],
-                                           train_cfg["image_size"]))
+                                           train_cfg["image_size"],
+                                           train_cfg.get("input_size")))
             predict_meter.lap("preprocess")
             if len(window) == n_segment:
                 probs = classify_clip(model, window, device)

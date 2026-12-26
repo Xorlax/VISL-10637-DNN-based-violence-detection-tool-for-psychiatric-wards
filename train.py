@@ -19,6 +19,13 @@ The latency of every phase is printed and saved: train_latency, val_latency and
 train_eval_latency (the clean train score) in history.json, test in test_metrics.json (see
 utils.LatencyMeter).
 
+With the config key ema, the model also keeps an exponential moving average (EMA) of its
+weights, updated after every optimizer step:  ema = ema_decay * ema + (1 - ema_decay) * weights.
+Val, the clean train score, best.pt / last.pt (key "model") and the final test then use the EMA
+weights; the raw weights are saved too (key "raw_model") and their val score is logged as
+val_raw_* in history.json, so the two can be compared. (EMA of weights: Polyak & Juditsky 1992;
+used e.g. by EfficientNet and timm's ModelEmaV2.)
+
 Training recipe (SGD with momentum, cosine learning-rate schedule, ImageNet init) follows
 the official TSM training scripts:
     https://github.com/mit-han-lab/temporal-shift-module (main.py, --lr_type cos)
@@ -40,9 +47,11 @@ from pathlib import Path
 import torch  # type: ignore[import-not-found,import-untyped]
 import yaml  # type: ignore[import-not-found,import-untyped]
 from torch import nn  # type: ignore[import-not-found,import-untyped]
+from torch.optim.swa_utils import (  # type: ignore[import-not-found,import-untyped]
+    AveragedModel, get_ema_multi_avg_fn)
 from torch.utils.data import DataLoader, Subset  # type: ignore[import-not-found,import-untyped]
 
-from dataset import VideoDataset, draw_from_pool, read_split_csv
+from dataset import VideoDataset, check_split, draw_from_pool, read_split_csv
 from learning_curves import plot_learning_curves
 from plot_history import plot_history
 from test import run_test
@@ -73,7 +82,9 @@ def make_loaders(cfg, device):
     for split, is_train in (("train", True), ("val", False)):
         ds = VideoDataset(splits_dir / f"{split}.csv", cfg["frames_dir"], cfg["n_segment"],
                           cfg["image_size"], train=is_train,
-                          strong_aug=cfg.get("strong_aug", OPTIONAL_DEFAULTS["strong_aug"]))
+                          strong_aug=cfg.get("strong_aug", OPTIONAL_DEFAULTS["strong_aug"]),
+                          input_size=cfg.get("input_size"),
+                          random_frames=cfg.get("random_frames", True))
         # drop_last in training: a batch of 1 clip breaks BatchNorm's batch statistics
         loaders.append(DataLoader(ds, batch_size=cfg["batch_size"], shuffle=is_train,
                                   num_workers=cfg["num_workers"],
@@ -96,7 +107,8 @@ def make_train_eval_loader(cfg, device):
             every epoch, no augmentation; yields (clips (B, T, 3, H, W) float, labels (B,)).
     """
     ds = VideoDataset(Path(cfg["splits_dir"]) / "train.csv", cfg["frames_dir"],
-                      cfg["n_segment"], cfg["image_size"], train=False)
+                      cfg["n_segment"], cfg["image_size"], train=False,
+                      input_size=cfg.get("input_size"))
     generator = torch.Generator().manual_seed(cfg["seed"])
     sample = torch.randperm(len(ds), generator=generator)[:TRAIN_EVAL_CLIPS].tolist()
     return DataLoader(Subset(ds, sample), batch_size=cfg["batch_size"], shuffle=False,
@@ -104,7 +116,8 @@ def make_train_eval_loader(cfg, device):
                       generator=generator)
 
 
-def train_one_epoch(model, loader, optimizer, criterion, device, scaler, use_amp, latency=None):
+def train_one_epoch(model, loader, optimizer, criterion, device, scaler, use_amp, latency=None,
+                    ema=None):
     """Run one training pass over the loader.
 
     Args:
@@ -117,7 +130,9 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, use_amp
         use_amp (bool): Run the forward pass under autocast (mixed precision).
         latency (LatencyMeter, optional): Gets the time per batch of the stages data (waiting
             for the DataLoader), transfer (copy to the device), forward (with the loss) and
-            backward (with the optimizer step).
+            backward (with the optimizer step and the EMA update).
+        ema (AveragedModel, optional): Moving average of the weights, updated after every
+            optimizer step.
 
     Returns:
         tuple:
@@ -141,6 +156,8 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler, use_amp
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
+        if ema is not None:
+            ema.update_parameters(model)
         latency.lap("backward")
 
         total_loss += loss.item() * labels.shape[0]
@@ -169,11 +186,16 @@ def train(cfg, final_test=True):
             checkpoint_dir/history.json.
 
     Raises:
-        ValueError: If select_by is not "accuracy" or "balanced_accuracy".
+        ValueError: If select_by is not "accuracy" or "balanced_accuracy", or the split breaks
+            the rules (config key split_shares, see dataset.check_split).
     """
     select_by = cfg.get("select_by", OPTIONAL_DEFAULTS["select_by"])
     if select_by not in ("accuracy", "balanced_accuracy"):
         raise ValueError(f"select_by must be accuracy or balanced_accuracy, got {select_by!r}")
+    if cfg.get("split_shares"):
+        print(check_split(cfg["splits_dir"], cfg["split_shares"]))
+    else:
+        print(f"note: the split in {cfg['splits_dir']} is not checked (split_shares is not set)")
     set_seed(cfg["seed"])
     device = get_device()
     use_amp = cfg["amp"] and device.type == "cuda"   # autocast float16 only helps on a GPU
@@ -196,6 +218,14 @@ def train(cfg, final_test=True):
                                 weight_decay=cfg["weight_decay"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg["epochs"])
     scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
+    # EMA of the weights and of the BatchNorm statistics (use_buffers); starts as a copy
+    ema = None
+    if cfg.get("ema", OPTIONAL_DEFAULTS["ema"]):
+        decay = cfg.get("ema_decay", OPTIONAL_DEFAULTS["ema_decay"])
+        ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(decay), use_buffers=True)
+        print(f"EMA of the weights, decay {decay} (averages about the last "
+              f"{1 / (1 - decay):.0f} steps; {len(train_loader)} steps per epoch)")
+    scored = model if ema is None else ema.module   # the weights that are scored and saved
 
     ckpt_dir = Path(cfg["checkpoint_dir"])
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -208,14 +238,19 @@ def train(cfg, final_test=True):
             train_loader.dataset.videos = draw_from_pool(train_videos, pool, pool_rng)
         meters = {phase: LatencyMeter(device) for phase in ("train", "val", "train_eval")}
         train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion,
-                                                device, scaler, use_amp, meters["train"])
-        val_loss, preds, labels = evaluate(model, val_loader, criterion, device, meters["val"])
+                                                device, scaler, use_amp, meters["train"], ema)
+        val_loss, preds, labels = evaluate(scored, val_loader, criterion, device, meters["val"])
         val_metrics = compute_metrics(preds, labels, num_classes=len(cfg["classes"]))
         entry = {"epoch": epoch, "lr": lr, "train_loss": train_loss, "train_acc": train_acc,
                  "val_loss": val_loss,
                  **{f"val_{key}": value for key, value in val_metrics.items()}}
+        if ema is not None:   # the raw weights on val too, to see what the EMA changes
+            raw_loss, preds, labels = evaluate(model, val_loader, criterion, device)
+            raw_metrics = compute_metrics(preds, labels, num_classes=len(cfg["classes"]))
+            entry.update({"val_raw_loss": raw_loss,
+                          **{f"val_raw_{key}": value for key, value in raw_metrics.items()}})
         # clean train score: same conditions as val, so the two can be compared
-        clean_loss, preds, labels = evaluate(model, train_eval_loader, criterion, device,
+        clean_loss, preds, labels = evaluate(scored, train_eval_loader, criterion, device,
                                              meters["train_eval"])
         clean_metrics = compute_metrics(preds, labels, num_classes=len(cfg["classes"]))
         entry.update({"train_eval_loss": clean_loss,
@@ -231,6 +266,9 @@ def train(cfg, final_test=True):
                              zip(cfg["classes"], val_metrics["class_accuracy"]))
         print(f"  val by class: {by_class}  balanced={val_metrics['balanced_accuracy']:.4f}  "
               f"(clean train balanced={clean_metrics['balanced_accuracy']:.4f})")
+        if ema is not None:
+            print(f"  EMA weights val_acc={val_metrics['accuracy']:.4f}, raw weights "
+                  f"val_acc={entry['val_raw_accuracy']:.4f}")
         for phase, meter in meters.items():
             entry[f"{phase}_latency"] = meter.summary()
             print(f"  latency {phase:<10} {format_latency(entry[f'{phase}_latency'])}")
@@ -238,8 +276,10 @@ def train(cfg, final_test=True):
         history.append(entry)
 
         # save last.pt every epoch, best.pt when the val score improves
-        state = {"epoch": epoch, "model": model.state_dict(),
+        state = {"epoch": epoch, "model": scored.state_dict(),
                  "optimizer": optimizer.state_dict(), "config": cfg, "val_metrics": val_metrics}
+        if ema is not None:
+            state["raw_model"] = model.state_dict()
         torch.save(state, ckpt_dir / "last.pt")
         if entry["saved_best"]:
             best_score = val_metrics[select_by]
@@ -367,6 +407,21 @@ def _self_test():
                         final_test=False)
             assert run[0]["train_loss"] != history[0]["train_loss"], f"{option} had no effect"
         print("[3e] strong_aug + nonfight_pool ... OK")
+
+        # 3f) EMA: best.pt holds the EMA weights (they reproduce the val score), the raw ones
+        #     are kept too and differ from them, and the raw val score is logged
+        ema_dir = Path(tmp) / "ema"
+        run = train(dict(cfg, ema=True, ema_decay=0.9, checkpoint_dir=str(ema_dir)),
+                    final_test=False)
+        assert all("val_raw_accuracy" in h for h in run), "raw val score missing"
+        saved = torch.load(ema_dir / "best.pt", weights_only=True)
+        assert any(not torch.equal(saved["model"][k], saved["raw_model"][k])
+                   for k in saved["model"] if saved["model"][k].is_floating_point()), (
+            "EMA weights equal the raw weights")
+        model, ckpt = load_checkpoint(ema_dir / "best.pt", device)
+        _, preds, labels = evaluate(model, val_loader, nn.CrossEntropyLoss(), device)
+        assert compute_metrics(preds, labels, 2)["accuracy"] == ckpt["val_metrics"]["accuracy"]
+        print("[3f] EMA of the weights ... OK")
 
         # 4) re-loading best.pt reproduces the val accuracy recorded during training
         model, ckpt = load_checkpoint(Path(cfg["checkpoint_dir"]) / "best.pt", device)

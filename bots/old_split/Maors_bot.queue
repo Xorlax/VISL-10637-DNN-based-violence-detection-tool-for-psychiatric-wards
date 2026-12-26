@@ -1,0 +1,8 @@
+# Maors_bot: less overfitting.   run name | code folder | changes to config_rose.yaml
+1_seed1                | code_v1 | seed=1
+2_weight_decay_0.001   | code_v1 | weight_decay=0.001
+3_dropout_0.7          | code_v1 | dropout=0.7
+4_strong_aug           | code_v2 | strong_aug=true
+5_strong_aug_redraw    | code_v2 | strong_aug=true nonfight_pool=data/rose_splits/train_nonfight_pool.csv
+6_strong_aug_seed1     | code_v2 | strong_aug=true seed=1
+7_n_segment_16_seed1   | code_v1 | n_segment=16 seed=1

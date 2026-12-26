@@ -7,6 +7,8 @@ runs/**
 !runs/**/
 !runs/bots/summary.csv
 !runs/bots/*/*/learning_curves.png
+!runs/bots_602020/summary.csv
+!runs/bots_602020/*/*/learning_curves.png
 
 # python
 __pycache__/

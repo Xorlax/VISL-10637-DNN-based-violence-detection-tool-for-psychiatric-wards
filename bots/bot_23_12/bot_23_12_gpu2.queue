@@ -1,0 +1,15 @@
+# bot_23_12, written by bots/bot_23_12.py; delete lines to skip runs
+# run name | code folder | changes to config_rose.yaml
+# 24.12: the batch-20 runs were removed: the GPU probe (bots/logs/bot_23_12_probe.log) shows batch 18 and 20 run out of the 24 GB
+002_lr0.01_wd0.0005_do0.5_bs16_s0 | code | lr=0.01 weight_decay=0.0005 dropout=0.5 batch_size=16 seed=0
+004_lr0.02_wd0.0005_do0.5_bs16_s0 | code | lr=0.02 weight_decay=0.0005 dropout=0.5 batch_size=16 seed=0
+006_lr0.01_wd0.001_do0.5_bs16_s0 | code | lr=0.01 weight_decay=0.001 dropout=0.5 batch_size=16 seed=0
+008_lr0.02_wd0.001_do0.5_bs16_s0 | code | lr=0.02 weight_decay=0.001 dropout=0.5 batch_size=16 seed=0
+010_lr0.01_wd0.002_do0.5_bs16_s0 | code | lr=0.01 weight_decay=0.002 dropout=0.5 batch_size=16 seed=0
+012_lr0.02_wd0.002_do0.5_bs16_s0 | code | lr=0.02 weight_decay=0.002 dropout=0.5 batch_size=16 seed=0
+014_lr0.01_wd0.005_do0.5_bs16_s0 | code | lr=0.01 weight_decay=0.005 dropout=0.5 batch_size=16 seed=0
+016_lr0.02_wd0.005_do0.5_bs16_s0 | code | lr=0.02 weight_decay=0.005 dropout=0.5 batch_size=16 seed=0
+018_lr0.01_wd0.0005_do0.5_bs16_s1 | code | lr=0.01 weight_decay=0.0005 dropout=0.5 batch_size=16 seed=1
+020_lr0.02_wd0.0005_do0.5_bs16_s1 | code | lr=0.02 weight_decay=0.0005 dropout=0.5 batch_size=16 seed=1
+034_lr0.01_wd0.0005_do0.5_bs16_s2 | code | lr=0.01 weight_decay=0.0005 dropout=0.5 batch_size=16 seed=2
+036_lr0.02_wd0.0005_do0.5_bs16_s2 | code | lr=0.02 weight_decay=0.0005 dropout=0.5 batch_size=16 seed=2

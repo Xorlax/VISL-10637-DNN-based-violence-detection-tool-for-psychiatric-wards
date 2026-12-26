@@ -1,0 +1,42 @@
+# Config for prepare_data.py, train.py, test.py, infer.py and benchmark.py.
+# The 60/20/20 split made from ALL clips by make_split.py (not the official ROSE split).
+# Every key is required (utils.load_config fails loudly if one is missing).
+
+# ---------------------------------------------------------------- data
+raw_dir: data/rose_clips            # raw videos, one folder per class (see README)
+frames_dir: data/rose_frames_602020  # written by make_split.py; old clips are links to data/rose_frames
+splits_dir: data/rose_splits_602020  # written by make_split.py: train.csv, val.csv, test.csv
+split_shares: [0.6, 0.2, 0.2]  # train, val, test; train.py and test.py stop if the split breaks it
+classes: [NonFight, Fight]   # class folder names; list index = label (Fight = 1 = positive)
+frames_per_video: 32         # evenly spaced frames kept per video
+frame_short_side: 256        # frames are resized so their short side is this many pixels
+val_ratio: 0.2               # not used here (see split_shares)
+test_ratio: 0.2              # not used here (see split_shares)
+
+# ---------------------------------------------------------------- model
+arch: large                  # MobileNetV3 "large" or "small"
+n_segment: 16                # frames per clip T (project default since 20.12.2026)
+shift_div: 8                 # 1/shift_div of the channels is shifted per direction
+causal_shift: true           # true = past-only shift, for online use (project default since 20.12.2026)
+dropout: 0.5
+pretrained: true             # start from torchvision's ImageNet weights
+image_size: 224              # square crop fed to the model
+
+# ---------------------------------------------------------------- training
+# SGD + cosine schedule, like the official TSM training scripts (--lr_type cos)
+seed: 0
+batch_size: 16               # clips per batch (project default since 20.12.2026)
+num_workers: 8               # DataLoader worker processes
+epochs: 25
+lr: 0.01
+momentum: 0.9
+weight_decay: 0.0005
+amp: true                    # mixed precision; only takes effect on a GPU
+
+# ---------------------------------------------------------------- outputs
+checkpoint_dir: checkpoints/rose_602020  # last.pt and best.pt
+results_dir: results/rose_602020         # test.py metrics
+
+# ---------------------------------------------------------------- inference
+infer_clip_seconds: 2.5      # time span covered by one T-frame clip in infer.py
+                             # (match the length of the training videos; ROSE clips = 2.5 s, RWF-2000 = 5 s)

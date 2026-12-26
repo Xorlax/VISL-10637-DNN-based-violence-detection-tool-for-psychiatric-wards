@@ -1,8 +1,8 @@
-# Maors_bot: less overfitting.   run name | code folder | changes to config_rose.yaml
-1_seed1                | code_v1 | seed=1
-2_weight_decay_0.001   | code_v1 | weight_decay=0.001
-3_dropout_0.7          | code_v1 | dropout=0.7
-4_strong_aug           | code_v2 | strong_aug=true
-5_strong_aug_redraw    | code_v2 | strong_aug=true nonfight_pool=data/rose_splits/train_nonfight_pool.csv
-6_strong_aug_seed1     | code_v2 | strong_aug=true seed=1
-7_n_segment_16_seed1   | code_v1 | n_segment=16 seed=1
+# Maors_bot: learning rate x weight decay, 60/20/20 split, 16 frames, batch 16, causal shift, seed 0.
+# run name | code folder | changes to config_rose.yaml
+1_lr_0.01_wd_0.001       | code_v3 | lr=0.01 weight_decay=0.001
+2_lr_0.01_wd_0.005       | code_v3 | lr=0.01 weight_decay=0.005
+3_lr_0.005_wd_0.0005     | code_v3 | lr=0.005 weight_decay=0.0005
+4_lr_0.02_wd_0.0005      | code_v3 | lr=0.02 weight_decay=0.0005
+5_lr_0.005_wd_0.002      | code_v3 | lr=0.005 weight_decay=0.002
+6_lr_0.02_wd_0.002       | code_v3 | lr=0.02 weight_decay=0.002

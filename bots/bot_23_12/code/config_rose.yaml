@@ -1,0 +1,59 @@
+# Config for prepare_data.py, train.py, test.py, infer.py and benchmark.py.
+# The 60/20/20 split made from ALL clips by make_split.py (not the official ROSE split).
+# Every key is required (utils.load_config fails loudly if one is missing).
+
+# ---------------------------------------------------------------- data
+raw_dir: data/rose_clips            # raw videos, one folder per class (see README)
+frames_dir: data/rose_frames_602020_75f  # written by reextract_frames.py: 75 frames per clip
+                                          # (32-frame version: data/rose_frames_602020)
+splits_dir: data/rose_splits_602020_75f  # the same split as data/rose_splits_602020, with the
+                                          # new num_frames (written by reextract_frames.py)
+split_shares: [0.6, 0.2, 0.2]  # train, val, test; train.py and test.py stop if the split breaks it
+classes: [NonFight, Fight]   # class folder names; list index = label (Fight = 1 = positive)
+frames_per_video: 75         # evenly spaced frames kept per clip: all of a 2.5 s clip at 30 fps
+                             # (25 fps clips have 62 frames, 24 fps 60: they keep all)
+frame_short_side: 256        # frames are resized so their short side is this many pixels
+val_ratio: 0.2               # not used here (see split_shares)
+test_ratio: 0.2              # not used here (see split_shares)
+
+# ---------------------------------------------------------------- model
+arch: large                  # MobileNetV3 "large" or "small"
+n_segment: 25                # frames per clip T (since 23.12.2026; every 3rd frame at 30 fps)
+shift_div: 8                 # 1/shift_div of the channels is shifted per direction
+causal_shift: true           # true = past-only shift, for online use (project default since 20.12.2026)
+dropout: 0.5
+pretrained: true             # start from torchvision's ImageNet weights
+image_size: 224              # square crop; only used when input_size is []
+input_size: [256, 455]       # [height, width]: the WHOLE frame is letterboxed to this size
+                             # (scaled to fit, black bars, no crop); [] = old 224 square crop
+
+# ---------------------------------------------------------------- training
+# SGD + cosine schedule, like the official TSM training scripts (--lr_type cos)
+seed: 0
+batch_size: 16               # clips per batch (training runs on an RTX 3090, 24 GB: ~19.5 GiB at T=25, 256x455)
+num_workers: 8               # DataLoader worker processes
+epochs: 25
+lr: 0.01
+momentum: 0.9
+weight_decay: 0.0005
+amp: true                    # mixed precision; only takes effect on a GPU
+
+# ---------------------------------------------------------------- augmentation
+# 23.12.2026: only the horizontal flip and the random frame per segment are on
+random_frames: true          # random frame per segment in training (exact segments, see
+                             # dataset.sample_indices); false = center frame, as in val/test
+strong_aug: false            # scale jitter + color jitter (not allowed together with input_size)
+nonfight_pool: ""            # "" = no new NonFight clips drawn every epoch
+
+# ---------------------------------------------------------------- weight averaging
+ema: true                    # exponential moving average (EMA) of the weights; val, best.pt,
+                             # last.pt and the test use the EMA weights (raw ones also saved)
+ema_decay: 0.999             # averages about the last 1/(1-0.999) = 1000 optimizer steps
+
+# ---------------------------------------------------------------- outputs
+checkpoint_dir: checkpoints/rose_602020  # last.pt and best.pt
+results_dir: results/rose_602020         # test.py metrics
+
+# ---------------------------------------------------------------- inference
+infer_clip_seconds: 2.5      # time span covered by one T-frame clip in infer.py
+                             # (match the length of the training videos; ROSE clips = 2.5 s, RWF-2000 = 5 s)

@@ -18,13 +18,14 @@ import torch  # type: ignore[import-not-found,import-untyped]
 from utils import build_model, get_device, load_config, set_seed
 
 
-def benchmark(model, n_segment, image_size, device, warmup, runs):
+def benchmark(model, n_segment, image_size, device, warmup, runs, input_size=None):
     """Time the forward pass of one clip.
 
     Args:
         model (nn.Module): Video classifier, (1, T, 3, H, W) -> logits (1, K), on `device`.
         n_segment (int): T, frames per clip.
-        image_size (int): Frame height and width.
+        image_size (int): Frame height and width (square input).
+        input_size (list of int, optional): [height, width]; replaces image_size.
         device (torch.device): Device to run on.
         warmup (int): Untimed runs first (lets cuDNN / caches settle), >= 0.
         runs (int): Timed runs, >= 1.
@@ -39,7 +40,8 @@ def benchmark(model, n_segment, image_size, device, warmup, runs):
     if runs < 1 or warmup < 0:
         raise ValueError(f"need runs >= 1 and warmup >= 0, got runs={runs}, warmup={warmup}")
     model.eval()
-    clip = torch.randn(1, n_segment, 3, image_size, image_size, device=device)   # (1, T, 3, H, W)
+    height, width = input_size or (image_size, image_size)
+    clip = torch.randn(1, n_segment, 3, height, width, device=device)   # (1, T, 3, H, W)
     times_ms = []
     with torch.no_grad():
         for i in range(warmup + runs):
@@ -105,8 +107,10 @@ def main():
     cfg = load_config(args.config)
     device = get_device()
     model = build_model(dict(cfg, pretrained=False)).to(device)   # weights don't affect speed
-    r = benchmark(model, cfg["n_segment"], cfg["image_size"], device, args.warmup, args.runs)
-    print(f"{cfg['arch']} MobileNetV3 + TSM, T={cfg['n_segment']}, {cfg['image_size']}px, "
+    r = benchmark(model, cfg["n_segment"], cfg["image_size"], device, args.warmup, args.runs,
+                  cfg["input_size"])
+    size = "x".join(map(str, cfg["input_size"])) if cfg["input_size"] else cfg["image_size"]
+    print(f"{cfg['arch']} MobileNetV3 + TSM, T={cfg['n_segment']}, {size}px, "
           f"device {device}, {args.runs} runs")
     print(f"  latency per clip: mean {r['mean_ms']:.1f} ms, median {r['median_ms']:.1f} ms, "
           f"min {r['min_ms']:.1f} ms")

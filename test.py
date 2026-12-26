@@ -22,7 +22,7 @@ import torch  # type: ignore[import-not-found,import-untyped]
 from torch import nn  # type: ignore[import-not-found,import-untyped]
 from torch.utils.data import DataLoader  # type: ignore[import-not-found,import-untyped]
 
-from dataset import VideoDataset
+from dataset import VideoDataset, check_split
 from utils import (LatencyMeter, build_model, compute_metrics, evaluate, format_latency,
                    get_device, load_checkpoint, load_config, make_dummy_dataset, set_seed)
 
@@ -43,13 +43,23 @@ def run_test(cfg, checkpoint_path, split):
     Returns:
         dict: Metrics from utils.compute_metrics plus loss, split, checkpoint, epoch, classes,
             batch_size, device and latency (LatencyMeter.summary).
+
+    Raises:
+        ValueError: With split_shares set: if the split breaks the rules (dataset.check_split),
+            or the checkpoint was trained on another split (it may have seen the test videos).
     """
     device = get_device()
     model, ckpt = load_checkpoint(checkpoint_path, device)
     train_cfg = ckpt["config"]
+    if cfg.get("split_shares"):
+        print(check_split(cfg["splits_dir"], cfg["split_shares"]))
+        if Path(train_cfg["splits_dir"]) != Path(cfg["splits_dir"]):
+            raise ValueError(f"{checkpoint_path} was trained on {train_cfg['splits_dir']}, not on "
+                             f"{cfg['splits_dir']}: it may have seen these videos in training")
 
     ds = VideoDataset(Path(cfg["splits_dir"]) / f"{split}.csv", cfg["frames_dir"],
-                      train_cfg["n_segment"], train_cfg["image_size"], train=False)
+                      train_cfg["n_segment"], train_cfg["image_size"], train=False,
+                      input_size=train_cfg.get("input_size"))
     loader = DataLoader(ds, batch_size=cfg["batch_size"], shuffle=False,
                         num_workers=cfg["num_workers"], pin_memory=device.type == "cuda")
     latency = LatencyMeter(device)

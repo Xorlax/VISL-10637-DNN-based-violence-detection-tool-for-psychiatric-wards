@@ -29,6 +29,28 @@ A) split folders (e.g. RWF-2000)       B) class folders only (e.g. RLVS)
 
 All random splits are stratified by class and seeded.
 
+### The 60/20/20 split of the ROSE videos
+
+Use `--config config_rose.yaml` for every new model. Its split uses all clips the 1000 long
+videos can give:
+
+| Set | Clips | Share | NonFight | Fight | Fight share |
+|---|---|---|---|---|---|
+| train | 13,288 | 60% | 7,696 | 5,592 | 42.1% |
+| val | 4,430 | 20% | 2,566 | 1,864 | 42.1% |
+| test | 4,430 | 20% | 2,566 | 1,864 | 42.1% |
+
+- All clips of one long video are in the same set (`data/rose_splits_602020/videos.csv`).
+- Some long videos show the same footage (one fight uploaded twice). The 28 pairs found so far are
+  listed in `same_footage.csv` and stay in the same set. There may be a few more.
+- The split was made once by `make_split.py` and stays fixed, so models can be compared. The script
+  refuses to overwrite it.
+- `train.py` and `test.py` stop if the split breaks these rules (config key `split_shares`).
+  `test.py` also refuses a model trained on another split: it may have seen the test videos.
+- Results on the old split (`data/rose_splits`, the official ROSE sets; everything in `runs/bots`
+  and `checkpoints/rose`) can't be compared with results on this one.
+- Don't delete `data/rose_frames`: most frame folders in `data/rose_frames_602020` are links to it.
+
 ## Run
 
 | Step | Command | Output |
@@ -75,7 +97,8 @@ These config keys may be left out; the defaults are in `utils.OPTIONAL_DEFAULTS`
 |---|---|---|
 | `select_by` | `accuracy` | val score that chooses `best.pt`: `accuracy` or `balanced_accuracy` (mean of the Fight and NonFight accuracies) |
 | `strong_aug` | `false` | training only: random crop size (66-100% of the short side) and mild brightness / contrast / saturation changes, the same for all frames of a clip |
-| `nonfight_pool` | empty | training only: CSV with all NonFight train windows, made once by `python make_nonfight_pool.py --config config_rose.yaml`; every epoch draws new ones, as many per video as in `train.csv` |
+| `split_shares` | `[]` (no check) | shares of train, val and test, e.g. `[0.6, 0.2, 0.2]`; `train.py` and `test.py` stop if the split doesn't have them, if the Fight share differs between the sets, or if a long video or the same footage is in two sets |
+| `nonfight_pool` | empty | training only: CSV with all NonFight train windows, only for the old split (the new one uses all clips already); every epoch draws new ones, as many per video as in `train.csv` |
 
 Single values can be changed for one run: `python train.py --config config_rose.yaml --set seed=1 lr=0.005`.
 `--no-test` skips the final test.
@@ -90,15 +113,17 @@ each, as Slurm jobs. They keep running after you log out.
 | Start, or continue after a stop | `bots/start_bots.sh` (both) or `bots/start_bots.sh Maors_bot` |
 | Are they running? | `squeue -u $USER` |
 | Watch a bot (Ctrl+C leaves the view, the bot goes on) | `tail -f bots/logs/Maors_bot.log` |
-| Watch a training run | `tail -f runs/bots/Maors_bot/<run>/log.txt` |
-| All results so far | `python bot.py --summary`, or open `runs/bots/summary.csv` |
+| Watch a training run | `tail -f runs/bots_602020/Maors_bot/<run>/log.txt` |
+| All results so far | `python bot.py --summary`, or open `runs/bots_602020/summary.csv` |
 | Stop a bot | `scancel -u $USER -n Maors_bot` |
 
 Every run uses a frozen copy of the code (`bots/code_v1`, ...) and never the test split. After a
 restart, finished runs are skipped and an interrupted run starts over. No run starts that would
 end more than 20 hours after the first start; for a new series, use another `--out` folder or
-rename `runs/bots`. The cluster machine trains from its own disk, so data that is added later must
-be packed into `bots/stage/*.tar`.
+rename `runs/bots_602020`. The cluster machine trains from its own disk; `bots/copy_frames.py` copies
+the split and its frames there at the start of a job.
+
+The first series of runs used the old split: queues in `bots/old_split`, results in `runs/bots`.
 
 ### Latency
 
@@ -140,6 +165,7 @@ For custom sweeps, use `--grid`, for example:
 | `tsm_mobilenetv3.py` | Model: MobileNetV3 (torchvision-compatible weights) + temporal shift |
 | `dataset.py` | `VideoDataset`: TSN-style frame sampling, crop / flip, normalization |
 | `prepare_data.py` | Frame extraction and train / val / test splitting |
+| `make_split.py` | Makes the fixed 60/20/20 split from all clips of the long videos |
 | `train.py` | Training loop (SGD + cosine LR, mixed precision on GPU), checkpoints |
 | `learning_curves.py` | Loss, accuracy, train-val gap and accuracy by class per epoch in one image, with an over- / underfitting verdict; called by `train.py` every epoch |
 | `plot_history.py` | Accuracy-per-epoch graphs (train / val / test); called by `train.py` every epoch, or `python plot_history.py <history.json or train log>` |
@@ -162,6 +188,7 @@ python tsm_mobilenetv3.py
 python utils.py
 python dataset.py
 python prepare_data.py --self-test
+python make_split.py --self-test
 python train.py --self-test
 python sweep.py --self-test
 python bot.py --self-test

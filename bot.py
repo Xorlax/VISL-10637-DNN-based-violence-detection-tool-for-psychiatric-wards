@@ -23,8 +23,8 @@ folder (a fast local disk); finished files are copied to <out> about once a minu
     (<out>/first_start.txt), estimated from the time per epoch of the runs so far.
 
 Usage (normally through bots/start_bots.sh):
-    python bot.py Maors_bot --queue-dir bots --out runs/bots --work .
-    python bot.py --summary --queue-dir bots --out runs/bots        (only rebuild summary.csv)
+    python bot.py Maors_bot --queue-dir bots --out runs/bots_602020 --work .
+    python bot.py --summary --queue-dir bots --out runs/bots_602020        (only rebuild summary.csv)
     python bot.py --self-test
 """
 
@@ -435,7 +435,8 @@ def _self_test():
         cfg = yaml.safe_load((Path(__file__).resolve().parent / CONFIG_NAME).read_text(
             encoding="utf-8"))
         cfg.update(frames_dir="data/frames", splits_dir="data/splits", arch="small", n_segment=4,
-                   image_size=64, pretrained=False, batch_size=2, num_workers=0, epochs=2)
+                   image_size=64, pretrained=False, batch_size=2, num_workers=0, epochs=2,
+                   split_shares=[])   # the fake data has no 60/20/20 split
         (code / CONFIG_NAME).write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
         # 1) read_queue: comments, changes, malformed lines
@@ -503,7 +504,8 @@ def main():
     parser = argparse.ArgumentParser(description="Work through a queue of training runs")
     parser.add_argument("name", nargs="?", help="bot name; its queue is <queue-dir>/<name>.queue")
     parser.add_argument("--queue-dir", default="bots", help="folder with the queue files")
-    parser.add_argument("--out", default="runs/bots", help="output folder, shared by all bots")
+    parser.add_argument("--out", default="runs/bots_602020",
+                        help="output folder, shared by all bots")
     parser.add_argument("--work", default=".", help="folder that holds data/ (fast disk)")
     parser.add_argument("--hours", type=float, default=20,
                         help="runs must end within this many hours of the first start")

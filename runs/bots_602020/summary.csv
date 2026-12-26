@@ -1,0 +1,13 @@
+bot,run,change,status,epochs_done,best_epoch,best_balanced_accuracy,last5_balanced_accuracy,best_fight_accuracy,best_nonfight_accuracy,clean_train_balanced_accuracy,train_val_gap,last5_train_val_gap,lowest_val_loss,lowest_val_loss_epoch,run_hours,minutes_per_epoch
+Maors_bot,1_lr_0.01_wd_0.001,lr=0.01 weight_decay=0.001,finished,25,23,0.7517,0.7411,0.735,0.7685,0.9368,0.1851,0.181,0.541,19,1.51,3.63
+Maors_bot,2_lr_0.01_wd_0.005,lr=0.01 weight_decay=0.005,finished,25,25,0.7102,0.6449,0.6111,0.8094,0.7788,0.0686,0.0514,0.5458,25,1.51,3.63
+Maors_bot,3_lr_0.005_wd_0.0005,lr=0.005 weight_decay=0.0005,finished,25,19,0.7401,0.7368,0.7012,0.779,0.9927,0.2526,0.2578,0.5893,1,1.53,3.67
+Maors_bot,4_lr_0.02_wd_0.0005,lr=0.02 weight_decay=0.0005,finished,25,23,0.7598,0.7554,0.7752,0.7443,0.9175,0.1577,0.1581,0.5183,15,1.52,3.64
+Maors_bot,5_lr_0.005_wd_0.002,lr=0.005 weight_decay=0.002,finished,25,23,0.7415,0.7325,0.7226,0.7603,0.9341,0.1926,0.1964,0.5621,19,1.51,3.63
+Maors_bot,6_lr_0.02_wd_0.002,lr=0.02 weight_decay=0.002,finished,25,25,0.7284,0.7047,0.6658,0.7911,0.7963,0.0678,0.0658,0.5333,25,1.51,3.63
+Matans_bot,1_lr_0.01_wd_0.0005,lr=0.01 weight_decay=0.0005,finished,25,22,0.7494,0.7479,0.7334,0.7654,0.9852,0.2358,0.2369,0.6003,6,1.57,3.77
+Matans_bot,2_lr_0.01_wd_0.002,lr=0.01 weight_decay=0.002,finished,25,24,0.7524,0.7476,0.7157,0.7892,0.8718,0.1194,0.1139,0.5129,21,1.59,3.82
+Matans_bot,3_lr_0.005_wd_0.001,lr=0.005 weight_decay=0.001,finished,25,19,0.7438,0.728,0.6711,0.8164,0.9743,0.2305,0.2566,0.5753,4,1.56,3.74
+Matans_bot,4_lr_0.02_wd_0.001,lr=0.02 weight_decay=0.001,finished,25,25,0.7495,0.737,0.6733,0.8258,0.8644,0.1149,0.107,0.526,19,1.56,3.75
+Matans_bot,5_lr_0.005_wd_0.005,lr=0.005 weight_decay=0.005,finished,25,24,0.7353,0.7241,0.7484,0.7221,0.8286,0.0934,0.097,0.5357,25,1.58,3.79
+Matans_bot,6_lr_0.02_wd_0.005,lr=0.02 weight_decay=0.005,finished,25,23,0.6923,0.6853,0.7446,0.6399,0.7205,0.0283,0.0401,0.5745,25,1.5,3.59
